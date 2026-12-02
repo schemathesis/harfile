@@ -2,6 +2,34 @@
 
 ## [Unreleased] - TBD
 
+### Changed
+
+- The writer to Rust, shipped as compiled wheels, with byte-identical output.
+- **BREAKING**: Models from dataclasses to Rust classes. `repr`, `==`, `asdict()`, pickling and pattern matching are
+  unchanged, and setting a field to a value of the wrong type raises `TypeError`. `dataclasses.fields`,
+  `dataclasses.replace`, `dataclasses.is_dataclass` and `typing.get_type_hints` do not apply: use `copy.copy` and set
+  fields instead of `dataclasses.replace`.
+- `add_entry` and `close` to raise `OSError` after a failed write, instead of writing past the cut-off point.
+
+### Added
+
+- `harfile` Rust crate with the same writer.
+- `harfile.__version__`.
+- Wheels for CPython 3.10+ and free-threaded CPython 3.15+ on Linux with glibc (x86_64, aarch64, i686, armv7, riscv64,
+  ppc64le, s390x) and musl (the same without s390x), macOS (x86_64, arm64) and Windows (x64, x86, arm64), plus a
+  Pyodide wheel.
+- Wheels for free-threaded CPython 3.14 on x86_64 and arm64 Linux (glibc and musl), macOS and Windows, and for PyPy 3.11
+  and 3.12 on x86_64 and aarch64 Linux (glibc), macOS and x64 Windows.
+
+### Removed
+
+- **BREAKING**: Support for Python 3.8 and 3.9.
+
+### Performance
+
+- Up to 4x faster `add_entry`.
+- Up to 1.9x faster model creation on CPython 3.14+.
+
 ## [0.7.1] - 2026-11-22
 
 ### Fixed

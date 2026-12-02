@@ -1,28 +1,269 @@
-name: Release to PyPI
+name: Python Release
 
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - python-v*
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MANIFEST: crates/harfile-py/Cargo.toml
+  # Version-specific wheels: on CPython the models get a faster constructor, which the stable ABI cannot provide.
+  INTERPRETERS: python3.14 python3.14t python3.15 python3.15t
+  PYPY: pypy3.11 pypy3.12
+  # Writes one entry through the installed wheel.
+  WHEEL_CHECK: |
+    import io, json, harfile
+    out = io.StringIO()
+    with harfile.open(out) as har:
+        har.add_entry(
+            startedDateTime="2026-01-01T00:00:00Z",
+            time=1,
+            request=harfile.Request(method="GET", url="http://example.com", httpVersion="HTTP/1.1"),
+            response=harfile.Response(status=200, statusText="OK", httpVersion="HTTP/1.1"),
+            timings=harfile.Timings(send=0, wait=1, receive=0),
+        )
+    assert json.loads(out.getvalue())["log"]["entries"][0]["response"]["status"] == 200
+
+permissions:
+  contents: read
 
 jobs:
+  sdist:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          enable-cache: false
+      - run: uv build --sdist --out-dir dist crates/harfile-py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist
 
-  pypi-publish:
-    name: Upload release to PyPI
-    runs-on: ubuntu-22.04
+  # Every target gets an `abi3` wheel (CPython 3.10+) and an `abi3t` wheel (CPython 3.15+, free-threaded included).
+  # Targets with `version-specific` also get faster wheels for CPython 3.14 and 3.15 (free-threaded included), and
+  # PyPy wheels where `pypy` is set: pip prefers them over the stable ABI wheels.
+  wheels:
+    name: wheels (${{ matrix.os }} / ${{ matrix.target }} / ${{ matrix.manylinux }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64
+            manylinux: auto
+            version-specific: true
+            pypy: true
+          - os: ubuntu-24.04
+            target: x86_64
+            manylinux: musllinux_1_2
+            version-specific: true
+          - os: ubuntu-24.04
+            target: aarch64
+            manylinux: auto
+            version-specific: true
+            pypy: true
+          - os: ubuntu-24.04
+            target: aarch64
+            manylinux: musllinux_1_2
+            version-specific: true
+          - os: macos-15
+            target: x86_64
+            manylinux: ''
+            version-specific: true
+            pypy: true
+          - os: macos-15
+            target: aarch64
+            manylinux: ''
+            version-specific: true
+            pypy: true
+          - os: windows-2025
+            target: x64
+            manylinux: ''
+            version-specific: true
+            pypy: true
+          - os: ubuntu-24.04
+            target: i686
+            manylinux: auto
+          - os: ubuntu-24.04
+            target: i686
+            manylinux: musllinux_1_2
+          - os: ubuntu-24.04
+            target: armv7
+            manylinux: auto
+          - os: ubuntu-24.04
+            target: armv7
+            manylinux: musllinux_1_2
+          - os: ubuntu-24.04
+            target: riscv64
+            manylinux: auto
+          - os: ubuntu-24.04
+            target: riscv64
+            manylinux: musllinux_1_2
+          - os: ubuntu-24.04
+            target: ppc64le
+            manylinux: auto
+          - os: ubuntu-24.04
+            target: ppc64le
+            manylinux: musllinux_1_2
+          - os: ubuntu-24.04
+            target: s390x
+            manylinux: auto
+          - os: windows-2025
+            target: x86
+            python-architecture: x86
+            manylinux: ''
+          - os: windows-11-arm
+            target: aarch64
+            manylinux: ''
+            version-specific: true
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # Linux builds run in manylinux containers that have every interpreter; macOS and Windows need them installed.
+      - uses: actions/setup-python@v7
+        if: ${{ matrix.pypy && !matrix.manylinux }}
+        with:
+          python-version: |
+            pypy3.11
+            pypy3.12
+      - uses: actions/setup-python@v7
+        if: ${{ matrix.version-specific && !matrix.manylinux }}
+        with:
+          python-version: |
+            3.14
+            3.14t
+            3.15
+            3.15t
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.python-architecture }}
+      - name: Build version-specific wheels
+        if: ${{ matrix.version-specific }}
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: >-
+            --release -m ${{ env.MANIFEST }} --out dist --no-default-features
+            --interpreter ${{ env.INTERPRETERS }} ${{ matrix.pypy && env.PYPY || '' }}
+      - name: Build abi3 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release -m ${{ env.MANIFEST }} --out dist
+      - uses: actions/setup-python@v7
+        id: abi3t-python
+        with:
+          python-version: '3.15'
+          architecture: ${{ matrix.python-architecture }}
+      - name: Build abi3t wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: >-
+            --release -m ${{ env.MANIFEST }} --out dist --no-default-features --features abi3t
+            --interpreter ${{ matrix.manylinux && 'python3.15' || steps.abi3t-python.outputs.python-path }}
+      - name: Check wheel
+        if: ${{ !matrix.manylinux }}
+        run: |
+          python -m pip install harfile --no-index --find-links dist
+          python -c "$WHEEL_CHECK"
+      # Linux wheels are checked in a matching container, emulated on other architectures. Python 3.14 picks the
+      # version-specific wheel where there is one, `abi3` elsewhere.
+      - uses: docker/setup-qemu-action@v4
+        if: ${{ matrix.manylinux }}
+      - name: Check wheel (Linux)
+        if: ${{ matrix.manylinux }}
+        env:
+          TARGET: ${{ matrix.target }}
+          IMAGE: ${{ matrix.manylinux == 'auto' && 'slim' || 'alpine' }}
+        run: |
+          case "$TARGET" in
+            x86_64) platform=amd64 ;;
+            aarch64) platform=arm64 ;;
+            i686) platform=386 ;;
+            armv7) platform=arm/v7 ;;
+            *) platform=$TARGET ;;
+          esac
+          # The bundled pip rejects `riscv64` wheels.
+          docker run --rm --platform "linux/$platform" -v "$PWD/dist:/dist" -e WHEEL_CHECK "python:3.14-$IMAGE" sh -c \
+            'pip install -q --upgrade pip && pip install harfile --no-index --find-links /dist && python -c "$WHEEL_CHECK"'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.manylinux }}
+          if-no-files-found: error
+          path: dist/*.whl
+
+  pyodide:
+    runs-on: ubuntu-24.04
+    env:
+      PYODIDE_VERSION: 314.0.7
+      PYODIDE_BUILD_VERSION: 0.39.2
+      PYODIDE_PYTHON_VERSION: 3.14.2
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYODIDE_PYTHON_VERSION }}
+      - name: Install pyodide-build and the Pyodide cross-build environment
+        run: |
+          pip install pyodide-build==${{ env.PYODIDE_BUILD_VERSION }}
+          pyodide xbuildenv install ${{ env.PYODIDE_VERSION }}
+      - run: rustup target add wasm32-unknown-emscripten
+      - run: pyodide build crates/harfile-py --outdir dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-pyodide
+          if-no-files-found: error
+          path: dist/*.whl
+
+  release:
+    name: Release
+    runs-on: ubuntu-24.04
+    if: "startsWith(github.ref, 'refs/tags/')"
+    needs:
+      - sdist
+      - wheels
+      - pyodide
+    # The PyPI Trusted Publisher names this workflow file and environment: keep both.
     environment: release
     permissions:
-      id-token: write
+      contents: write
+      id-token: write # Trusted Publishing on PyPI
     steps:
-    - uses: actions/checkout@v7.0.1
-    - name: Set up Python
-      uses: actions/setup-python@v7
-      with:
-        python-version: "3.10"
-
-    - run: pip install hatch
-
-    - name: Build package
-      run: hatch build
-
-    - name: Publish package distributions to PyPI
-      uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Extract version
+        run: echo "version=${GITHUB_REF#refs/tags/python-v}" >> "$GITHUB_ENV"
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          make_latest: false
+          draft: true
+          name: "[Python] Release ${{ env.version }}"
+          files: dist/*

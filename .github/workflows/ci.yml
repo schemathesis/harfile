@@ -1,72 +1,192 @@
 name: CI
 
 on:
-  pull_request:
-    paths:
-      - '**.py'
-      - '.github/workflows/*.yml'
-      - '.pre-commit-config.yaml'
-      - 'pyproject.toml'
-      - 'tox.ini'
-      - 'mypy.ini'
   push:
     branches:
       - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTFLAGS: -Dwarnings
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
 
 jobs:
   pre-commit:
     name: Generic pre-commit checks
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 1
 
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v8.2.0
       - run: SKIP=mypy uvx prek run --all-files
 
   mypy:
     name: Mypy
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 1
 
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v8.2.0
       - run: uvx prek run mypy --all-files
 
-  tests:
+  test:
+    name: Tests (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-22.04]
-        python: ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
-
-    name: Tests on ${{ matrix.python }}
-    runs-on: ${{ matrix.os }}
+        toolchain: [stable, beta, "1.85.0"]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 1
+          persist-credentials: false
 
-      - uses: actions/setup-python@v7
+      - uses: dtolnay/rust-toolchain@master
         with:
-          python-version: ${{ matrix.python }}
+          toolchain: ${{ matrix.toolchain }}
 
-      - run: pip install tox tox-gh-actions
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.toolchain }}
 
-      - run: python -m tox
+      - run: cargo test -p harfile --no-fail-fast
+
+  test-coverage:
+    name: Coverage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          enable-cache: false
+
+      # The Python tests run against an instrumented extension, so the bindings and the core paths they reach count
+      # too. The version-specific build is the one with the vectorcall constructor.
+      - name: Generate code coverage
+        run: |
+          source <(cargo llvm-cov show-env --sh)
+          export CARGO_TARGET_DIR="$CARGO_LLVM_COV_TARGET_DIR"
+          cargo llvm-cov clean --workspace
+          cargo test -p harfile
+          uv venv --python 3.14 .venv-coverage
+          uv pip install --python .venv-coverage maturin
+          VIRTUAL_ENV="$PWD/.venv-coverage" .venv-coverage/bin/maturin develop --uv --extras tests \
+            -m crates/harfile-py/Cargo.toml --no-default-features
+          .venv-coverage/bin/pytest crates/harfile-py/tests-py
+          cargo llvm-cov report --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7.1.1
         with:
-          name: codecov-${{ matrix.python }}
+          files: lcov.info
+          fail_ci_if_error: true
           token: ${{ secrets.CODECOV_TOKEN }}
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets
+      # The version-specific build compiles the vectorcall constructor.
+      - run: cargo clippy -p harfile-py --all-targets --no-default-features
+
+  fmt:
+    name: Rustfmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  # One job per wheel kind the release ships: `abi3` on every CPython from 3.10, version-specific builds on CPython 3.14+
+  # (free-threaded included) and PyPy, and `abi3t` on free-threaded 3.15.
+  test-python:
+    name: Python ${{ matrix.build.python }} ${{ matrix.build.kind }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        build:
+          - { python: "3.10", kind: abi3, args: "" }
+          - { python: "3.11", kind: abi3, args: "" }
+          - { python: "3.12", kind: abi3, args: "" }
+          - { python: "3.13", kind: abi3, args: "" }
+          - { python: "3.14", kind: abi3, args: "" }
+          - { python: "3.15", kind: abi3, args: "" }
+          - { python: "3.14", kind: version-specific, args: "--no-default-features" }
+          - { python: "3.14t", kind: version-specific, args: "--no-default-features" }
+          - { python: "3.15", kind: version-specific, args: "--no-default-features" }
+          - { python: "3.15t", kind: version-specific, args: "--no-default-features" }
+          - { python: "pypy3.11", kind: version-specific, args: "--no-default-features" }
+          - { python: "3.15t", kind: abi3t, args: "--no-default-features --features abi3t" }
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/harfile-py
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v8.2.0
+      - run: uv python install ${{ matrix.build.python }}
+      - run: uvx --with=".[tests]" --python='${{ matrix.build.python }}' pytest tests-py
+        env:
+          MATURIN_PEP517_ARGS: ${{ matrix.build.args }}
+
+  test-sdist:
+    name: Install from sdist
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v8.2.0
+      - run: uv build --sdist --out-dir dist crates/harfile-py
+      - run: uvx --with "$(ls dist/*.tar.gz)" --with pytest --with hypothesis --with jsonschema pytest crates/harfile-py/tests-py

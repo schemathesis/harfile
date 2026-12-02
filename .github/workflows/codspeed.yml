@@ -7,21 +7,36 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   benchmarks:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
+          persist-credentials: false
 
-      - name: Install dependencies
-        run: pip install ".[bench]"
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: astral-sh/setup-uv@v8.2.0
+
+      # The version-specific build, as released for CPython 3.14, keeping symbols and line tables so that flamegraphs
+      # name Rust functions.
+      - name: Build the extension and install benchmark dependencies
+        run: |
+          uv venv --python 3.14
+          uv pip install "./crates/harfile-py[bench]"
+        env:
+          MATURIN_PEP517_ARGS: --no-default-features
+          MATURIN_STRIP: "false"
+          CARGO_PROFILE_RELEASE_STRIP: "none"
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
 
       - name: Run benchmarks
         uses: CodSpeedHQ/action@v5.6.3
         with:
           token: ${{ secrets.CODSPEED_TOKEN }}
           mode: "instrumentation"
-          run: pytest benches/*.py --codspeed
+          run: .venv/bin/pytest benches/har.py --codspeed

@@ -1,0 +1,22 @@
+[package]
+name = "harfile"
+version = "0.7.1"
+description = "Streaming writer for HTTP Archive (HAR) files"
+keywords = ["har", "http", "testing"]
+categories = ["encoding", "development-tools::testing"]
+readme = "README.md"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+itoa = "1.0.19"
+zmij = "1.0.23"
+
+[dev-dependencies]
+test-case = "3.3.1"

@@ -10,7 +10,7 @@ This package provides a zero-dependency writer for building HAR (HTTP Archive) f
 
 **NOTES**:
 
-- The writer assumes a single-threaded environment.
+- Use each `HarFile` from one thread at a time.
 - Pages are not supported.
 - `add_entry` writes each entry to the file right away. If the `with` block raises, the file keeps the entries written so far and stays valid.
 - `add_entry` raises `ValueError` on a closed file and on `NaN` or `Infinity` numbers.
@@ -21,6 +21,9 @@ This package provides a zero-dependency writer for building HAR (HTTP Archive) f
 ```
 pip install harfile
 ```
+
+Wheels cover CPython 3.10+ and PyPy on most platforms. Elsewhere, pip builds `harfile` from source, which needs a
+[Rust toolchain](https://rustup.rs/).
 
 ## Usage
 
