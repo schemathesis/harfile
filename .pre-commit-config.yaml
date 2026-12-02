@@ -23,7 +23,7 @@ repos:
     rev: v2.4.1
     hooks:
       - id: mypy
-        exclude: ^(tests|benches)/.*$
+        exclude: ^(crates/harfile-py/tests-py|benches)/.*$
         args: []
 
   - repo: https://github.com/astral-sh/ruff-pre-commit

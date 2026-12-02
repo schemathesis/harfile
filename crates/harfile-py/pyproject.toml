@@ -1,0 +1,53 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "harfile"
+dynamic = ["version"]
+description = "Writer for HTTP Archive (HAR) files"
+keywords = ["har", "http", "testing"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: Implementation :: PyPy",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
+]
+authors = [{ name = "Dmitry Dygalo", email = "dmitry@dygalo.dev" }]
+maintainers = [{ name = "Dmitry Dygalo", email = "dmitry@dygalo.dev" }]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+tests = [
+    "hypothesis>=6",
+    "jsonschema>=4.18.0",
+    "pytest>=8",
+]
+bench = [
+    "pytest-codspeed>=5.0.3",
+]
+
+[project.urls]
+Changelog = "https://github.com/schemathesis/harfile/blob/main/CHANGELOG.md"
+"Bug Tracker" = "https://github.com/schemathesis/harfile"
+Funding = "https://github.com/sponsors/Stranger6667"
+"Source Code" = "https://github.com/schemathesis/harfile"
+
+[tool.maturin]
+python-source = "python"
+module-name = "harfile._harfile"
+strip = true
+include = [{ path = "rust-toolchain.toml", format = ["sdist"] }]

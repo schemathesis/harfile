@@ -1,0 +1,29 @@
+name: Rust Release
+
+on:
+  push:
+    tags:
+      - rust-v*
+
+permissions:
+  contents: write
+
+jobs:
+  rust-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo publish -p harfile
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+      - name: Extract version
+        run: echo "version=${GITHUB_REF#refs/tags/rust-v}" >> "$GITHUB_ENV"
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          make_latest: false
+          draft: true
+          name: "[Rust] Release ${{ env.version }}"
