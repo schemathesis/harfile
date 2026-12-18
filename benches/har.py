@@ -98,3 +98,10 @@ def test_writing_har():
     with harfile.open(buffer) as har:
         for entry in ENTRIES:
             har.add_entry(**entry)
+
+
+@pytest.mark.benchmark
+def test_writing_har_to_file(tmp_path):
+    with harfile.open(tmp_path / "test.har") as har:
+        for entry in ENTRIES:
+            har.add_entry(**entry)
