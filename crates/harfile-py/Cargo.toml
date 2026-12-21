@@ -1,0 +1,33 @@
+[package]
+name = "harfile-py"
+version = "0.7.1"
+description = "Writer for HTTP Archive (HAR) files"
+readme = "../../README.md"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lib]
+name = "_harfile"
+crate-type = ["cdylib"]
+
+[features]
+default = ["abi3"]
+# One wheel for every CPython from 3.10. A build without it (one wheel per Python version) gives the models a
+# vectorcall constructor, which is faster to call: release builds use it from Python 3.14.
+abi3 = ["pyo3/abi3-py310"]
+# One wheel per platform for CPython 3.15+, free-threaded builds included. Also without the vectorcall constructor.
+abi3t = ["pyo3/abi3t-py315"]
+
+[lints]
+workspace = true
+
+[dependencies]
+harfile = { path = "../harfile" }
+pyo3 = { version = "0.30", features = ["extension-module"] }
+
+[build-dependencies]
+pyo3-build-config = { version = "0.30", features = ["resolve-config"] }
