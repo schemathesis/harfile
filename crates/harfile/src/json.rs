@@ -142,6 +142,17 @@ fn escape_run<const N: usize>(
 #[doc(hidden)]
 pub fn write_str(buf: &mut Vec<u8>, value: &str) {
     let bytes = value.as_bytes();
+    if bytes.len() < 16
+        && bytes
+            .iter()
+            .all(|&byte| matches!(byte, 0x20..=0x7e) && !matches!(byte, b'"' | b'\\'))
+    {
+        buf.reserve(bytes.len() + 2);
+        buf.push(b'"');
+        buf.extend_from_slice(bytes);
+        buf.push(b'"');
+        return;
+    }
     if bytes.len() < 16 {
         // Most HAR strings are this short: a smaller buffer is cheaper to zero.
         let mut tmp = [0u8; SHORT_BUFFER];
@@ -210,49 +221,13 @@ fn is_json_integer(value: &str) -> bool {
     }
 }
 
-/// Writes `value` like Python's `float.__repr__`: the shortest round-trip digits, in positional notation
-/// for decimal exponents from -4 to 15 and in scientific notation (`1e+16`, `1e-05`) otherwise.
+/// Writes the shortest digits that read back as `value`.
 fn write_float(buf: &mut Vec<u8>, value: f64) -> Result<(), Error> {
     if !value.is_finite() {
         return Err(Error::NonFiniteFloat(value));
     }
-    let mut buffer = zmij::Buffer::new();
-    let formatted = buffer.format_finite(value).as_bytes();
-    if value == 0.0 || value.abs() >= 1e-4 {
-        // Same layout as `repr` here, digits included (both round ties to even).
-        buf.extend_from_slice(formatted);
-    } else {
-        write_small_float(buf, formatted);
-    }
+    buf.extend_from_slice(zmij::Buffer::new().format_finite(value).as_bytes());
     Ok(())
-}
-
-/// Rewrites `zmij` output below 1e-4 in `repr` layout: `0.000015` -> `1.5e-05`, `1e-7` -> `1e-07`.
-fn write_small_float(buf: &mut Vec<u8>, formatted: &[u8]) {
-    let (sign, formatted) = match formatted.split_first() {
-        Some((b'-', rest)) => (&b"-"[..], rest),
-        _ => (&b""[..], formatted),
-    };
-    buf.extend_from_slice(sign);
-    if let Some(split) = formatted.iter().position(|&byte| byte == b'e') {
-        // Already scientific: pad the exponent to two digits.
-        let (mantissa, exponent) = (&formatted[..split], &formatted[split + 2..]);
-        buf.extend_from_slice(mantissa);
-        buf.extend_from_slice(b"e-");
-        if exponent.len() < 2 {
-            buf.push(b'0');
-        }
-        buf.extend_from_slice(exponent);
-    } else {
-        // Positional `0.0000d...`: the value is in [1e-5, 1e-4), so the exponent is always -5.
-        let digits = formatted.strip_prefix(b"0.0000").unwrap_or(formatted);
-        buf.push(digits[0]);
-        if digits.len() > 1 {
-            buf.push(b'.');
-            buf.extend_from_slice(&digits[1..]);
-        }
-        buf.extend_from_slice(b"e-05");
-    }
 }
 
 #[cfg(test)]
@@ -276,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn floats_match_python_repr() {
+    fn floats_are_shortest_round_trip_digits() {
         for (value, expected) in [
             (0.0, "0.0"),
             (-0.0, "-0.0"),
@@ -285,21 +260,22 @@ mod tests {
             (2.5, "2.5"),
             (123.456, "123.456"),
             (1e-4, "0.0001"),
-            (1e-5, "1e-05"),
-            (1.5e-7, "1.5e-07"),
+            (1e-5, "0.00001"),
+            (1.5e-7, "1.5e-7"),
             (1e15, "1000000000000000.0"),
             (1e16, "1e+16"),
             (1.2345e16, "1.2345e+16"),
             (-1e100, "-1e+100"),
             (5e-324, "5e-324"),
-            (1.5e-5, "1.5e-05"),
-            (-1e-7, "-1e-07"),
+            (1.5e-5, "0.000015"),
+            (-1e-7, "-1e-7"),
             (1.2345e-100, "1.2345e-100"),
             (1_658_206_780_088_562.3, "1658206780088562.2"),
             (f64::MAX, "1.7976931348623157e+308"),
             (123_456_789.012_345_68, "123456789.01234569"),
         ] {
             assert_eq!(float(value), expected, "{value:?}");
+            assert_eq!(expected.parse::<f64>(), Ok(value), "{value:?}");
         }
     }
 

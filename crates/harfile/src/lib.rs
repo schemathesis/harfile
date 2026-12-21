@@ -487,6 +487,8 @@ fn write_software<S: AsRef<str>>(buf: &mut Vec<u8>, software: &Creator<S>) {
 }
 
 /// `", "key": "`, with the `, ` separator of Python's default `json` output.
+#[doc(hidden)]
+#[macro_export]
 macro_rules! key {
     ($name:literal) => {
         concat!(", \"", $name, "\": ")
@@ -494,6 +496,8 @@ macro_rules! key {
 }
 
 /// An entry field on its own line, as `HarFile.add_entry` lays them out.
+#[doc(hidden)]
+#[macro_export]
 macro_rules! entry_field {
     ($name:literal) => {
         concat!(",\n                \"", $name, "\": ").as_bytes()
@@ -536,13 +540,14 @@ fn write_entry<S: AsRef<str>>(
 }
 
 /// A single-line JSON object with Python's default `", "` and `": "` separators.
-struct Object<'b> {
+#[doc(hidden)]
+pub struct Object<'b> {
     buf: &'b mut Vec<u8>,
     is_empty: bool,
 }
 
 impl<'b> Object<'b> {
-    fn new(buf: &'b mut Vec<u8>) -> Self {
+    pub fn new(buf: &'b mut Vec<u8>) -> Self {
         buf.push(b'{');
         Object {
             buf,
@@ -551,7 +556,7 @@ impl<'b> Object<'b> {
     }
 
     /// Writes `key`, a [`key!`] literal: one copy, dropping the separator before the first key.
-    fn key(&mut self, key: &str) -> &mut Vec<u8> {
+    pub fn key(&mut self, key: &str) -> &mut Vec<u8> {
         debug_assert!(key.starts_with(", \""), "not a `key!` literal: {key:?}");
         let key = if self.is_empty { &key[2..] } else { key };
         self.is_empty = false;
@@ -559,19 +564,19 @@ impl<'b> Object<'b> {
         self.buf
     }
 
-    fn str<S: AsRef<str>>(&mut self, key: &str, value: &S) -> &mut Self {
+    pub fn str<S: AsRef<str>>(&mut self, key: &str, value: &S) -> &mut Self {
         json::write_str(self.key(key), value.as_ref());
         self
     }
 
-    fn opt_str<S: AsRef<str>>(&mut self, key: &str, value: Option<&S>) -> &mut Self {
+    pub fn opt_str<S: AsRef<str>>(&mut self, key: &str, value: Option<&S>) -> &mut Self {
         if let Some(value) = value {
             self.str(key, value);
         }
         self
     }
 
-    fn opt_bool(&mut self, key: &str, value: Option<bool>) -> &mut Self {
+    pub fn opt_bool(&mut self, key: &str, value: Option<bool>) -> &mut Self {
         if let Some(value) = value {
             let literal: &[u8] = if value { b"true" } else { b"false" };
             self.key(key).extend_from_slice(literal);
@@ -579,7 +584,14 @@ impl<'b> Object<'b> {
         self
     }
 
-    fn number<S: AsRef<str>>(&mut self, key: &str, value: &Number<S>) -> Result<&mut Self, Error> {
+    /// # Errors
+    ///
+    /// Returns an error for a number JSON cannot hold.
+    pub fn number<S: AsRef<str>>(
+        &mut self,
+        key: &str,
+        value: &Number<S>,
+    ) -> Result<&mut Self, Error> {
         json::write_number(self.key(key), value)?;
         Ok(self)
     }
@@ -602,7 +614,7 @@ impl<'b> Object<'b> {
         self
     }
 
-    fn end(&mut self) {
+    pub fn end(&mut self) {
         self.buf.push(b'}');
     }
 }
@@ -796,6 +808,205 @@ mod tests {
             comment: None,
         };
         HarWriter::new(out, &software, &software, None).expect("header fits")
+    }
+
+    fn cookie() -> Cookie<&'static str> {
+        Cookie {
+            name: "session",
+            value: "1",
+            path: Some("/"),
+            domain: Some("example.com"),
+            expires: Some("2026-01-02T00:00:00Z"),
+            http_only: Some(true),
+            secure: Some(false),
+            comment: Some("c"),
+        }
+    }
+
+    fn cache_entry() -> CacheEntry<&'static str> {
+        CacheEntry {
+            expires: "e",
+            last_access: "l",
+            e_tag: "t",
+            hit_count: 3.into(),
+            comment: Some("x"),
+        }
+    }
+
+    fn full_request() -> Request<&'static str> {
+        Request {
+            method: "POST",
+            url: "http://127.0.0.1/",
+            http_version: "HTTP/1.1",
+            cookies: vec![
+                cookie(),
+                Cookie {
+                    name: "plain",
+                    value: "2",
+                    path: None,
+                    domain: None,
+                    expires: None,
+                    http_only: None,
+                    secure: None,
+                    comment: None,
+                },
+            ],
+            headers: vec![Record {
+                name: "Content-Type",
+                value: "multipart/form-data",
+                comment: Some("h"),
+            }],
+            query_string: vec![Record {
+                name: "q",
+                value: "\u{e9}",
+                comment: None,
+            }],
+            post_data: Some(PostData {
+                mime_type: "multipart/form-data",
+                params: Some(vec![
+                    PostParameter {
+                        name: "file",
+                        value: Some("data"),
+                        file_name: Some("a.txt"),
+                        content_type: Some("text/plain"),
+                        comment: Some("p"),
+                    },
+                    PostParameter {
+                        name: "empty",
+                        value: None,
+                        file_name: None,
+                        content_type: None,
+                        comment: None,
+                    },
+                ]),
+                text: Some("data"),
+                comment: Some("pd"),
+            }),
+            headers_size: 10.into(),
+            body_size: 4.into(),
+            comment: Some("req"),
+        }
+    }
+
+    fn full_response() -> Response<&'static str> {
+        Response {
+            status: 200.into(),
+            status_text: "OK",
+            http_version: "HTTP/1.1",
+            cookies: vec![cookie()],
+            headers: vec![],
+            content: Content {
+                size: 4.into(),
+                compression: Some(2.into()),
+                mime_type: "text/plain",
+                text: Some("ZGF0YQ=="),
+                encoding: Some("base64"),
+                comment: Some("ct"),
+            },
+            redirect_url: "",
+            headers_size: 20.into(),
+            body_size: 4.into(),
+            comment: Some("resp"),
+        }
+    }
+
+    #[test]
+    fn writes_python_json_layout() {
+        let creator = Creator {
+            name: "test",
+            version: "1",
+            comment: Some("made by test"),
+        };
+        let browser = Creator {
+            name: "b",
+            version: "2",
+            comment: None,
+        };
+        let mut writer =
+            HarWriter::new(Vec::new(), &creator, &browser, Some("log comment")).expect("in memory");
+        writer
+            .add_entry(&Entry {
+                started_date_time: "2026-01-01T00:00:00+00:00",
+                time: 1.5.into(),
+                request: full_request(),
+                response: full_response(),
+                timings: Timings {
+                    send: 1.into(),
+                    wait: 2.into(),
+                    receive: 3.into(),
+                    blocked: 4.into(),
+                    dns: 5.into(),
+                    connect: 6.into(),
+                    ssl: 7.into(),
+                    comment: Some("tm"),
+                },
+                cache: Some(Cache {
+                    before_request: Some(cache_entry()),
+                    after_request: Some(cache_entry()),
+                    comment: Some("cache"),
+                }),
+                server_ip_address: Some("127.0.0.1"),
+                connection: Some("42"),
+                comment: Some("entry"),
+            })
+            .expect("valid entry");
+        let mut minimal = entry(Number::BigInt("123456789012345678901234567890"));
+        minimal.started_date_time = "2026-01-01T00:00:01+00:00";
+        minimal.request.url = "/";
+        minimal.request.post_data = Some(PostData {
+            mime_type: "text/plain",
+            params: None,
+            text: None,
+            comment: None,
+        });
+        minimal.response.status = 204.into();
+        minimal.response.status_text = "";
+        minimal.cache = Some(Cache {
+            before_request: None,
+            after_request: None,
+            comment: None,
+        });
+        writer.add_entry(&minimal).expect("valid entry");
+        let output = String::from_utf8(writer.finish().expect("in memory")).expect("ASCII");
+        assert_eq!(
+            output,
+            r#"{
+    "log": {
+        "version": "1.2",
+        "creator": {
+            "name": "test",
+            "version": "1",
+            "comment": "made by test"
+        },
+        "browser": {
+            "name": "b",
+            "version": "2"
+        },
+        "comment": "log comment",
+        "entries": [
+            {
+                "startedDateTime": "2026-01-01T00:00:00+00:00",
+                "time": 1.5,
+                "request": {"method": "POST", "url": "http://127.0.0.1/", "httpVersion": "HTTP/1.1", "cookies": [{"name": "session", "value": "1", "path": "/", "domain": "example.com", "expires": "2026-01-02T00:00:00Z", "httpOnly": true, "secure": false, "comment": "c"}, {"name": "plain", "value": "2"}], "headers": [{"name": "Content-Type", "value": "multipart/form-data", "comment": "h"}], "queryString": [{"name": "q", "value": "\u00e9"}], "headersSize": 10, "bodySize": 4, "postData": {"mimeType": "multipart/form-data", "params": [{"name": "file", "value": "data", "fileName": "a.txt", "contentType": "text/plain", "comment": "p"}, {"name": "empty"}], "text": "data", "comment": "pd"}, "comment": "req"},
+                "response": {"status": 200, "statusText": "OK", "httpVersion": "HTTP/1.1", "cookies": [{"name": "session", "value": "1", "path": "/", "domain": "example.com", "expires": "2026-01-02T00:00:00Z", "httpOnly": true, "secure": false, "comment": "c"}], "headers": [], "content": {"size": 4, "compression": 2, "mimeType": "text/plain", "text": "ZGF0YQ==", "encoding": "base64", "comment": "ct"}, "redirectURL": "", "headersSize": 20, "bodySize": 4, "comment": "resp"},
+                "timings": {"send": 1, "wait": 2, "receive": 3, "blocked": 4, "dns": 5, "connect": 6, "ssl": 7, "comment": "tm"},
+                "cache": {"beforeRequest": {"expires": "e", "lastAccess": "l", "eTag": "t", "hitCount": 3, "comment": "x"}, "afterRequest": {"expires": "e", "lastAccess": "l", "eTag": "t", "hitCount": 3, "comment": "x"}, "comment": "cache"},
+                "serverIPAddress": "127.0.0.1",
+                "connection": "42",
+                "comment": "entry"
+            },
+            {
+                "startedDateTime": "2026-01-01T00:00:01+00:00",
+                "time": 123456789012345678901234567890,
+                "request": {"method": "GET", "url": "/", "httpVersion": "HTTP/1.1", "cookies": [], "headers": [], "queryString": [], "headersSize": -1, "bodySize": -1, "postData": {"mimeType": "text/plain"}},
+                "response": {"status": 204, "statusText": "", "httpVersion": "HTTP/1.1", "cookies": [], "headers": [], "content": {"size": 0, "mimeType": ""}, "redirectURL": "", "headersSize": -1, "bodySize": -1},
+                "timings": {"send": 0, "wait": 0, "receive": 0, "blocked": -1, "dns": -1, "connect": -1, "ssl": -1},
+                "cache": {}
+            }
+        ]
+    }
+}"#
+        );
     }
 
     #[test_case(f64::NAN.into(), "Out of range float values are not JSON compliant: nan" ; "nan")]

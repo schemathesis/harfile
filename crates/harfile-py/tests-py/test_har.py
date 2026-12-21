@@ -7,7 +7,7 @@ import pickle
 import subprocess
 import sys
 
-import jsonschema
+import jsonschema_rs
 import pytest
 from hypothesis import HealthCheck, Phase, given, settings
 from hypothesis import strategies as st
@@ -270,7 +270,7 @@ HAR_SCHEMA = {
     "required": ["log"],
     "additionalProperties": False,
 }
-HAR_VALIDATOR = jsonschema.Draft7Validator(HAR_SCHEMA)
+HAR_VALIDATOR = jsonschema_rs.Draft7Validator(HAR_SCHEMA)
 
 
 st.register_type_strategy(
@@ -741,6 +741,30 @@ def test_partial_writes_are_retried():
     with harfile.open(output) as har:
         _add_entry(har)
     assert len(json.loads(output.value)["log"]["entries"]) == 1
+
+
+def test_write_without_return_value():
+    class Writer:
+        def __init__(self):
+            self.value = ""
+
+        def write(self, data):
+            self.value += data
+
+    output = Writer()
+    with harfile.open(output) as har:
+        _add_entry(har)
+    assert len(json.loads(output.value)["log"]["entries"]) == 1
+
+
+def test_write_reporting_more_than_it_got_is_rejected():
+    class Writer:
+        def write(self, data):
+            return len(data) + 1
+
+    har = harfile.open(Writer())
+    with pytest.raises(ValueError, match=r"write\(\) returned \d+ bytes for a \d+-byte buffer"):
+        _add_entry(har)
 
 
 def test_flush(tmp_path):

@@ -178,6 +178,9 @@ jobs:
       - run: uvx --with=".[tests]" --python='${{ matrix.build.python }}' pytest tests-py
         env:
           MATURIN_PEP517_ARGS: ${{ matrix.build.args }}
+          # Test dependencies without a wheel for this interpreter build from source, where their warnings must not fail
+          # the job. The `clippy` job denies warnings in this crate.
+          RUSTFLAGS: ""
 
   test-sdist:
     name: Install from sdist
@@ -189,4 +192,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v8.2.0
       - run: uv build --sdist --out-dir dist crates/harfile-py
-      - run: uvx --with "$(ls dist/*.tar.gz)" --with pytest --with hypothesis --with jsonschema pytest crates/harfile-py/tests-py
+      - run: uvx --with "$(ls dist/*.tar.gz)" --with pytest --with hypothesis --with jsonschema-rs pytest crates/harfile-py/tests-py

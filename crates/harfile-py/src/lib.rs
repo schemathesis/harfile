@@ -6,7 +6,7 @@ use std::ptr;
 #[cfg(fast_constructor)]
 use pyo3::ffi;
 
-use harfile::{Creator, Error, HAR_VERSION, HarWriter, Number, json};
+use harfile::{Creator, Error, HAR_VERSION, HarWriter, Object, entry_field, json, key};
 use pyo3::{
     PyTypeInfo,
     exceptions::{PyTypeError, PyValueError},
@@ -58,8 +58,13 @@ impl io::Write for FileWriter {
             let written = self
                 .fd
                 .bind(py)
-                .call_method1(intern!(py, "write"), (chunk,))?
-                .extract::<usize>()?;
+                .call_method1(intern!(py, "write"), (chunk,))?;
+            // A `write()` without a return value wrote everything.
+            let written = if written.is_none() {
+                buf.len()
+            } else {
+                written.extract::<usize>()?
+            };
             if written > buf.len() {
                 return Err(PyValueError::new_err(format!(
                     "write() returned {written} bytes for a {}-byte buffer",
@@ -121,148 +126,61 @@ fn truthy_str(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Str>> {
     }
 }
 
-fn number(value: &PyNumber) -> Number<&str> {
-    match &value.0 {
-        Number::Int(value) => Number::Int(*value),
-        Number::Float(value) => Number::Float(*value),
-        Number::BigInt(digits) => Number::BigInt(digits),
-    }
-}
-
 fn serialization_py_err(error: impl Into<PyErr>) -> Error {
     Error::Io(io::Error::other(error.into()))
 }
 
-macro_rules! key {
-    ($name:literal) => {
-        concat!(", \"", $name, "\": ")
-    };
+/// Writes a list field of Python model objects.
+fn list<T: models::Model>(
+    object: &mut Object<'_>,
+    py: Python<'_>,
+    key: &str,
+    items: &models::List,
+    mut write: impl FnMut(&mut Vec<u8>, &T),
+) -> Result<(), Error> {
+    let buf = object.key(key);
+    buf.push(b'[');
+    for (idx, item) in items.0.bind(py).iter().enumerate() {
+        if idx > 0 {
+            buf.extend_from_slice(b", ");
+        }
+        let item = item.cast_into::<T>().map_err(serialization_py_err)?;
+        let item = item.try_borrow().map_err(serialization_py_err)?;
+        write(buf, &item);
+    }
+    buf.push(b']');
+    Ok(())
 }
 
-macro_rules! entry_field {
-    ($name:literal) => {
-        concat!(",\n                \"", $name, "\": ").as_bytes()
-    };
-}
-
-/// A single-line JSON object that serializes Python models without intermediate Rust collections.
-struct Object<'b> {
-    buf: &'b mut Vec<u8>,
-    is_empty: bool,
-}
-
-impl<'b> Object<'b> {
-    fn new(buf: &'b mut Vec<u8>) -> Self {
-        buf.push(b'{');
-        Object {
-            buf,
-            is_empty: true,
-        }
-    }
-
-    fn key(&mut self, key: &str) -> &mut Vec<u8> {
-        debug_assert!(key.starts_with(", \""), "not a `key!` literal: {key:?}");
-        let key = if self.is_empty { &key[2..] } else { key };
-        self.is_empty = false;
-        self.buf.extend_from_slice(key.as_bytes());
-        self.buf
-    }
-
-    fn str(&mut self, key: &str, value: &str) -> &mut Self {
-        json::write_str(self.key(key), value);
-        self
-    }
-
-    fn opt_str(&mut self, key: &str, value: Option<&str>) -> &mut Self {
-        if let Some(value) = value {
-            self.str(key, value);
-        }
-        self
-    }
-
-    fn opt_bool(&mut self, key: &str, value: Option<bool>) -> &mut Self {
-        if let Some(value) = value {
-            self.key(key)
-                .extend_from_slice(if value { b"true" } else { b"false" });
-        }
-        self
-    }
-
-    fn number(&mut self, key: &str, value: &PyNumber) -> Result<&mut Self, Error> {
-        json::write_number(self.key(key), &number(value))?;
-        Ok(self)
-    }
-
-    fn list<T: models::Model>(
-        &mut self,
-        py: Python<'_>,
-        key: &str,
-        items: &models::List,
-        mut write: impl FnMut(&mut Vec<u8>, &T) -> Result<(), Error>,
-    ) -> Result<&mut Self, Error> {
-        let buf = self.key(key);
-        buf.push(b'[');
-        for (idx, item) in items.0.bind(py).iter().enumerate() {
-            if idx > 0 {
-                buf.extend_from_slice(b", ");
-            }
-            let item = item.cast_into::<T>().map_err(serialization_py_err)?;
-            let item = item.try_borrow().map_err(serialization_py_err)?;
-            write(buf, &item)?;
-        }
-        buf.push(b']');
-        Ok(self)
-    }
-
-    fn end(&mut self) {
-        self.buf.push(b'}');
-    }
-}
-
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "uses the uniform fallible list serializer callback"
-)]
-fn write_cookie(buf: &mut Vec<u8>, cookie: &models::Cookie) -> Result<(), Error> {
+fn write_cookie(buf: &mut Vec<u8>, cookie: &models::Cookie) {
     Object::new(buf)
         .str(key!("name"), &cookie.name)
         .str(key!("value"), &cookie.value)
-        .opt_str(key!("path"), cookie.path.as_deref())
-        .opt_str(key!("domain"), cookie.domain.as_deref())
-        .opt_str(key!("expires"), cookie.expires.as_deref())
+        .opt_str(key!("path"), cookie.path.as_ref())
+        .opt_str(key!("domain"), cookie.domain.as_ref())
+        .opt_str(key!("expires"), cookie.expires.as_ref())
         .opt_bool(key!("httpOnly"), cookie.httpOnly)
         .opt_bool(key!("secure"), cookie.secure)
-        .opt_str(key!("comment"), cookie.comment.as_deref())
+        .opt_str(key!("comment"), cookie.comment.as_ref())
         .end();
-    Ok(())
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "uses the uniform fallible list serializer callback"
-)]
-fn write_record(buf: &mut Vec<u8>, record: &models::Record) -> Result<(), Error> {
+fn write_record(buf: &mut Vec<u8>, record: &models::Record) {
     Object::new(buf)
         .str(key!("name"), &record.name)
         .str(key!("value"), &record.value)
-        .opt_str(key!("comment"), record.comment.as_deref())
+        .opt_str(key!("comment"), record.comment.as_ref())
         .end();
-    Ok(())
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "uses the uniform fallible list serializer callback"
-)]
-fn write_post_parameter(buf: &mut Vec<u8>, param: &models::PostParameter) -> Result<(), Error> {
+fn write_post_parameter(buf: &mut Vec<u8>, param: &models::PostParameter) {
     Object::new(buf)
         .str(key!("name"), &param.name)
-        .opt_str(key!("value"), param.value.as_deref())
-        .opt_str(key!("fileName"), param.fileName.as_deref())
-        .opt_str(key!("contentType"), param.contentType.as_deref())
-        .opt_str(key!("comment"), param.comment.as_deref())
+        .opt_str(key!("value"), param.value.as_ref())
+        .opt_str(key!("fileName"), param.fileName.as_ref())
+        .opt_str(key!("contentType"), param.contentType.as_ref())
+        .opt_str(key!("comment"), param.comment.as_ref())
         .end();
-    Ok(())
 }
 
 fn write_request(
@@ -275,12 +193,30 @@ fn write_request(
         .str(key!("method"), &request.method)
         .str(key!("url"), &request.url)
         .str(key!("httpVersion"), &request.httpVersion);
-    object.list::<models::Cookie>(py, key!("cookies"), &request.cookies, write_cookie)?;
-    object.list::<models::Record>(py, key!("headers"), &request.headers, write_record)?;
-    object.list::<models::Record>(py, key!("queryString"), &request.queryString, write_record)?;
+    list(
+        &mut object,
+        py,
+        key!("cookies"),
+        &request.cookies,
+        write_cookie,
+    )?;
+    list(
+        &mut object,
+        py,
+        key!("headers"),
+        &request.headers,
+        write_record,
+    )?;
+    list(
+        &mut object,
+        py,
+        key!("queryString"),
+        &request.queryString,
+        write_record,
+    )?;
     object
-        .number(key!("headersSize"), &request.headersSize)?
-        .number(key!("bodySize"), &request.bodySize)?;
+        .number(key!("headersSize"), &request.headersSize.0)?
+        .number(key!("bodySize"), &request.bodySize.0)?;
     if let Some(post_data) = &request.postData {
         let post_data = post_data
             .bind(py)
@@ -289,20 +225,15 @@ fn write_request(
         let mut inner = Object::new(object.key(key!("postData")));
         inner.str(key!("mimeType"), &post_data.mimeType);
         if let Some(params) = &post_data.params {
-            inner.list::<models::PostParameter>(
-                py,
-                key!("params"),
-                params,
-                write_post_parameter,
-            )?;
+            list(&mut inner, py, key!("params"), params, write_post_parameter)?;
         }
         inner
-            .opt_str(key!("text"), post_data.text.as_deref())
-            .opt_str(key!("comment"), post_data.comment.as_deref())
+            .opt_str(key!("text"), post_data.text.as_ref())
+            .opt_str(key!("comment"), post_data.comment.as_ref())
             .end();
     }
     object
-        .opt_str(key!("comment"), request.comment.as_deref())
+        .opt_str(key!("comment"), request.comment.as_ref())
         .end();
     Ok(())
 }
@@ -314,46 +245,58 @@ fn write_response(
 ) -> Result<(), Error> {
     let mut object = Object::new(buf);
     object
-        .number(key!("status"), &response.status)?
+        .number(key!("status"), &response.status.0)?
         .str(key!("statusText"), &response.statusText)
         .str(key!("httpVersion"), &response.httpVersion);
-    object.list::<models::Cookie>(py, key!("cookies"), &response.cookies, write_cookie)?;
-    object.list::<models::Record>(py, key!("headers"), &response.headers, write_record)?;
+    list(
+        &mut object,
+        py,
+        key!("cookies"),
+        &response.cookies,
+        write_cookie,
+    )?;
+    list(
+        &mut object,
+        py,
+        key!("headers"),
+        &response.headers,
+        write_record,
+    )?;
     let content = response
         .content
         .bind(py)
         .try_borrow()
         .map_err(serialization_py_err)?;
     let mut inner = Object::new(object.key(key!("content")));
-    inner.number(key!("size"), &content.size)?;
+    inner.number(key!("size"), &content.size.0)?;
     if let Some(compression) = &content.compression {
-        inner.number(key!("compression"), compression)?;
+        inner.number(key!("compression"), &compression.0)?;
     }
     inner
         .str(key!("mimeType"), &content.mimeType)
-        .opt_str(key!("text"), content.text.as_deref())
-        .opt_str(key!("encoding"), content.encoding.as_deref())
-        .opt_str(key!("comment"), content.comment.as_deref())
+        .opt_str(key!("text"), content.text.as_ref())
+        .opt_str(key!("encoding"), content.encoding.as_ref())
+        .opt_str(key!("comment"), content.comment.as_ref())
         .end();
     object
         .str(key!("redirectURL"), &response.redirectURL)
-        .number(key!("headersSize"), &response.headersSize)?
-        .number(key!("bodySize"), &response.bodySize)?
-        .opt_str(key!("comment"), response.comment.as_deref())
+        .number(key!("headersSize"), &response.headersSize.0)?
+        .number(key!("bodySize"), &response.bodySize.0)?
+        .opt_str(key!("comment"), response.comment.as_ref())
         .end();
     Ok(())
 }
 
 fn write_timings(buf: &mut Vec<u8>, timings: &models::Timings) -> Result<(), Error> {
     Object::new(buf)
-        .number(key!("send"), &timings.send)?
-        .number(key!("wait"), &timings.wait)?
-        .number(key!("receive"), &timings.receive)?
-        .number(key!("blocked"), &timings.blocked)?
-        .number(key!("dns"), &timings.dns)?
-        .number(key!("connect"), &timings.connect)?
-        .number(key!("ssl"), &timings.ssl)?
-        .opt_str(key!("comment"), timings.comment.as_deref())
+        .number(key!("send"), &timings.send.0)?
+        .number(key!("wait"), &timings.wait.0)?
+        .number(key!("receive"), &timings.receive.0)?
+        .number(key!("blocked"), &timings.blocked.0)?
+        .number(key!("dns"), &timings.dns.0)?
+        .number(key!("connect"), &timings.connect.0)?
+        .number(key!("ssl"), &timings.ssl.0)?
+        .opt_str(key!("comment"), timings.comment.as_ref())
         .end();
     Ok(())
 }
@@ -363,8 +306,8 @@ fn write_cache_entry(buf: &mut Vec<u8>, entry: &models::CacheEntry) -> Result<()
         .str(key!("expires"), &entry.expires)
         .str(key!("lastAccess"), &entry.lastAccess)
         .str(key!("eTag"), &entry.eTag)
-        .number(key!("hitCount"), &entry.hitCount)?
-        .opt_str(key!("comment"), entry.comment.as_deref())
+        .number(key!("hitCount"), &entry.hitCount.0)?
+        .opt_str(key!("comment"), entry.comment.as_ref())
         .end();
     Ok(())
 }
@@ -381,7 +324,7 @@ fn write_cache(buf: &mut Vec<u8>, py: Python<'_>, cache: &models::Cache) -> Resu
         }
     }
     object
-        .opt_str(key!("comment"), cache.comment.as_deref())
+        .opt_str(key!("comment"), cache.comment.as_ref())
         .end();
     Ok(())
 }
@@ -408,7 +351,7 @@ fn write_entry(
     buf.extend_from_slice(b"            {\n                \"startedDateTime\": ");
     json::write_str(buf, started_date_time);
     buf.extend_from_slice(entry_field!("time"));
-    json::write_number(buf, &number(time))?;
+    json::write_number(buf, &time.0)?;
     buf.extend_from_slice(entry_field!("request"));
     let request = request.try_borrow().map_err(serialization_py_err)?;
     write_request(buf, py, &request)?;
@@ -667,18 +610,18 @@ impl HarFile {
         if self.closed {
             return Err(PyValueError::new_err("I/O operation on closed file."));
         }
-        self.writer(py)?;
+        let writer = self.writer(py)?;
         let started_date_time = started_date_time(py, startedDateTime)?;
         let server_ip_address = truthy_str(serverIPAddress)?;
         let connection = truthy_str(connection)?;
         let comment = truthy_str(comment)?;
-        self.writer(py)?
+        writer
             .add_entry_with(|buf, is_first| {
                 write_entry(
                     buf,
                     py,
                     is_first,
-                    started_date_time.as_str(),
+                    &started_date_time,
                     &time,
                     request,
                     response,
@@ -702,21 +645,7 @@ fn add_model<T: models::Model>(module: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 /// `startedDateTime` as passed, or formatted from a `datetime`.
-enum StartedDateTime {
-    Formatted(String),
-    Passed(Str),
-}
-
-impl StartedDateTime {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Formatted(value) => value,
-            Self::Passed(value) => value,
-        }
-    }
-}
-
-fn started_date_time(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<StartedDateTime> {
+fn started_date_time(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<String> {
     // A subclass may override `isoformat`, so only `datetime` itself is formatted here.
     if let Ok(datetime) = value.cast_exact::<PyDateTime>()
         && let Some(tzinfo) = datetime.get_tzinfo()
@@ -728,14 +657,12 @@ fn started_date_time(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Start
                 .call_method0(intern!(py, "utcoffset"))?
                 .cast_into::<PyDelta>()
                 .ok()
-                .map(|delta| {
-                    (i64::from(delta.get_days()) * 86_400 + i64::from(delta.get_seconds()))
-                        * 1_000_000
-                        + i64::from(delta.get_microseconds())
-                })
+                // Offsets with seconds, as in historical local mean time, go through `isoformat` below.
+                .filter(|delta| delta.get_seconds() % 60 == 0 && delta.get_microseconds() == 0)
+                .map(|delta| delta.get_days() * 1440 + delta.get_seconds() / 60)
         };
         if let Some(offset) = offset {
-            return Ok(StartedDateTime::Formatted(isoformat(datetime, offset)));
+            return Ok(isoformat(datetime, offset));
         }
     }
     if value.is_instance(DATETIME.import(py, "datetime", "datetime")?)? {
@@ -743,16 +670,14 @@ fn started_date_time(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Start
         if value.getattr(intern!(py, "tzinfo"))?.is_none() {
             value = value.call_method0(intern!(py, "astimezone"))?;
         }
-        Ok(StartedDateTime::Passed(
-            value.call_method0(intern!(py, "isoformat"))?.extract()?,
-        ))
+        value.call_method0(intern!(py, "isoformat"))?.extract()
     } else {
-        string(value).map(StartedDateTime::Passed)
+        string(value).map(|value| value.to_string())
     }
 }
 
-/// Formats an aware `datetime` with its UTC offset in microseconds, like `datetime.isoformat`.
-fn isoformat(datetime: &Bound<'_, PyDateTime>, offset: i64) -> String {
+/// Formats an aware `datetime` with its UTC offset in minutes, like `datetime.isoformat`.
+fn isoformat(datetime: &Bound<'_, PyDateTime>, offset: i32) -> String {
     let mut out = String::with_capacity(32);
     push_digits(&mut out, datetime.get_year().unsigned_abs().into(), 4);
     out.push('-');
@@ -760,49 +685,22 @@ fn isoformat(datetime: &Bound<'_, PyDateTime>, offset: i64) -> String {
     out.push('-');
     push_digits(&mut out, datetime.get_day().into(), 2);
     out.push('T');
-    push_time(
-        &mut out,
-        u64::from(datetime.get_hour()),
-        u64::from(datetime.get_minute()),
-        u64::from(datetime.get_second()),
-        datetime.get_microsecond().into(),
-        false,
-    );
-    out.push(if offset < 0 { '-' } else { '+' });
-    let offset = offset.unsigned_abs();
-    let seconds = offset / 1_000_000;
-    push_time(
-        &mut out,
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60,
-        offset % 1_000_000,
-        true,
-    );
-    out
-}
-
-/// Writes `HH:MM:SS[.ffffff]`; an offset also omits zero seconds.
-fn push_time(
-    out: &mut String,
-    hour: u64,
-    minute: u64,
-    second: u64,
-    microsecond: u64,
-    offset: bool,
-) {
-    push_digits(out, hour, 2);
+    push_digits(&mut out, datetime.get_hour().into(), 2);
     out.push(':');
-    push_digits(out, minute, 2);
-    if offset && second == 0 && microsecond == 0 {
-        return;
-    }
+    push_digits(&mut out, datetime.get_minute().into(), 2);
     out.push(':');
-    push_digits(out, second, 2);
+    push_digits(&mut out, datetime.get_second().into(), 2);
+    let microsecond = datetime.get_microsecond();
     if microsecond != 0 {
         out.push('.');
-        push_digits(out, microsecond, 6);
+        push_digits(&mut out, microsecond.into(), 6);
     }
+    out.push(if offset < 0 { '-' } else { '+' });
+    let offset = offset.unsigned_abs();
+    push_digits(&mut out, (offset / 60).into(), 2);
+    out.push(':');
+    push_digits(&mut out, (offset % 60).into(), 2);
+    out
 }
 
 /// Writes `value` zero-padded to `width` digits.
