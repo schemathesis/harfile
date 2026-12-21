@@ -6,19 +6,16 @@ use std::ptr;
 #[cfg(fast_constructor)]
 use pyo3::ffi;
 
-use harfile::{
-    Cache, CacheEntry, Content, Cookie, Creator, Entry, HAR_VERSION, HarWriter, Number, PostData,
-    PostParameter, Record, Request, Response, Timings,
-};
+use harfile::{Creator, Error, HAR_VERSION, HarWriter, Number, json};
 use pyo3::{
-    PyClass, PyTypeInfo,
+    PyTypeInfo,
     exceptions::{PyTypeError, PyValueError},
     intern,
     prelude::*,
     sync::PyOnceLock,
     types::{
-        PyBytes, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyDict, PyList, PyString,
-        PyTimeAccess, PyType, PyTzInfo, PyTzInfoAccess,
+        PyBytes, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyDict, PyString, PyTimeAccess,
+        PyType, PyTzInfo, PyTzInfoAccess,
     },
 };
 
@@ -58,10 +55,18 @@ impl io::Write for FileWriter {
             } else {
                 ascii_string(py, buf)?.into_any()
             };
-            self.fd
+            let written = self
+                .fd
                 .bind(py)
-                .call_method1(intern!(py, "write"), (chunk,))?;
-            Ok(buf.len())
+                .call_method1(intern!(py, "write"), (chunk,))?
+                .extract::<usize>()?;
+            if written > buf.len() {
+                return Err(PyValueError::new_err(format!(
+                    "write() returned {written} bytes for a {}-byte buffer",
+                    buf.len()
+                )));
+            }
+            Ok(written)
         })
         .map_err(|error: PyErr| io::Error::other(error))
     }
@@ -116,19 +121,6 @@ fn truthy_str(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Str>> {
     }
 }
 
-fn borrow_all<'py, T: PyClass>(list: &Bound<'py, PyList>) -> PyResult<Vec<PyRef<'py, T>>> {
-    list.iter()
-        .map(|item| Ok(item.cast_into::<T>()?.try_borrow()?))
-        .collect()
-}
-
-fn borrow_list<'py, T: PyClass>(
-    py: Python<'py>,
-    list: &models::List,
-) -> PyResult<Vec<PyRef<'py, T>>> {
-    borrow_all(list.0.bind(py))
-}
-
 fn number(value: &PyNumber) -> Number<&str> {
     match &value.0 {
         Number::Int(value) => Number::Int(*value),
@@ -137,58 +129,314 @@ fn number(value: &PyNumber) -> Number<&str> {
     }
 }
 
-fn cookie(cookie: &models::Cookie) -> Cookie<&str> {
-    Cookie {
-        name: &cookie.name,
-        value: &cookie.value,
-        path: cookie.path.as_deref(),
-        domain: cookie.domain.as_deref(),
-        expires: cookie.expires.as_deref(),
-        http_only: cookie.httpOnly,
-        secure: cookie.secure,
-        comment: cookie.comment.as_deref(),
+fn serialization_py_err(error: impl Into<PyErr>) -> Error {
+    Error::Io(io::Error::other(error.into()))
+}
+
+macro_rules! key {
+    ($name:literal) => {
+        concat!(", \"", $name, "\": ")
+    };
+}
+
+macro_rules! entry_field {
+    ($name:literal) => {
+        concat!(",\n                \"", $name, "\": ").as_bytes()
+    };
+}
+
+/// A single-line JSON object that serializes Python models without intermediate Rust collections.
+struct Object<'b> {
+    buf: &'b mut Vec<u8>,
+    is_empty: bool,
+}
+
+impl<'b> Object<'b> {
+    fn new(buf: &'b mut Vec<u8>) -> Self {
+        buf.push(b'{');
+        Object {
+            buf,
+            is_empty: true,
+        }
+    }
+
+    fn key(&mut self, key: &str) -> &mut Vec<u8> {
+        debug_assert!(key.starts_with(", \""), "not a `key!` literal: {key:?}");
+        let key = if self.is_empty { &key[2..] } else { key };
+        self.is_empty = false;
+        self.buf.extend_from_slice(key.as_bytes());
+        self.buf
+    }
+
+    fn str(&mut self, key: &str, value: &str) -> &mut Self {
+        json::write_str(self.key(key), value);
+        self
+    }
+
+    fn opt_str(&mut self, key: &str, value: Option<&str>) -> &mut Self {
+        if let Some(value) = value {
+            self.str(key, value);
+        }
+        self
+    }
+
+    fn opt_bool(&mut self, key: &str, value: Option<bool>) -> &mut Self {
+        if let Some(value) = value {
+            self.key(key)
+                .extend_from_slice(if value { b"true" } else { b"false" });
+        }
+        self
+    }
+
+    fn number(&mut self, key: &str, value: &PyNumber) -> Result<&mut Self, Error> {
+        json::write_number(self.key(key), &number(value))?;
+        Ok(self)
+    }
+
+    fn list<T: models::Model>(
+        &mut self,
+        py: Python<'_>,
+        key: &str,
+        items: &models::List,
+        mut write: impl FnMut(&mut Vec<u8>, &T) -> Result<(), Error>,
+    ) -> Result<&mut Self, Error> {
+        let buf = self.key(key);
+        buf.push(b'[');
+        for (idx, item) in items.0.bind(py).iter().enumerate() {
+            if idx > 0 {
+                buf.extend_from_slice(b", ");
+            }
+            let item = item.cast_into::<T>().map_err(serialization_py_err)?;
+            let item = item.try_borrow().map_err(serialization_py_err)?;
+            write(buf, &item)?;
+        }
+        buf.push(b']');
+        Ok(self)
+    }
+
+    fn end(&mut self) {
+        self.buf.push(b'}');
     }
 }
 
-fn record(record: &models::Record) -> Record<&str> {
-    Record {
-        name: &record.name,
-        value: &record.value,
-        comment: record.comment.as_deref(),
-    }
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uses the uniform fallible list serializer callback"
+)]
+fn write_cookie(buf: &mut Vec<u8>, cookie: &models::Cookie) -> Result<(), Error> {
+    Object::new(buf)
+        .str(key!("name"), &cookie.name)
+        .str(key!("value"), &cookie.value)
+        .opt_str(key!("path"), cookie.path.as_deref())
+        .opt_str(key!("domain"), cookie.domain.as_deref())
+        .opt_str(key!("expires"), cookie.expires.as_deref())
+        .opt_bool(key!("httpOnly"), cookie.httpOnly)
+        .opt_bool(key!("secure"), cookie.secure)
+        .opt_str(key!("comment"), cookie.comment.as_deref())
+        .end();
+    Ok(())
 }
 
-fn post_parameter(param: &models::PostParameter) -> PostParameter<&str> {
-    PostParameter {
-        name: &param.name,
-        value: param.value.as_deref(),
-        file_name: param.fileName.as_deref(),
-        content_type: param.contentType.as_deref(),
-        comment: param.comment.as_deref(),
-    }
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uses the uniform fallible list serializer callback"
+)]
+fn write_record(buf: &mut Vec<u8>, record: &models::Record) -> Result<(), Error> {
+    Object::new(buf)
+        .str(key!("name"), &record.name)
+        .str(key!("value"), &record.value)
+        .opt_str(key!("comment"), record.comment.as_deref())
+        .end();
+    Ok(())
 }
 
-fn cache_entry(entry: &models::CacheEntry) -> CacheEntry<&str> {
-    CacheEntry {
-        expires: &entry.expires,
-        last_access: &entry.lastAccess,
-        e_tag: &entry.eTag,
-        hit_count: number(&entry.hitCount),
-        comment: entry.comment.as_deref(),
-    }
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uses the uniform fallible list serializer callback"
+)]
+fn write_post_parameter(buf: &mut Vec<u8>, param: &models::PostParameter) -> Result<(), Error> {
+    Object::new(buf)
+        .str(key!("name"), &param.name)
+        .opt_str(key!("value"), param.value.as_deref())
+        .opt_str(key!("fileName"), param.fileName.as_deref())
+        .opt_str(key!("contentType"), param.contentType.as_deref())
+        .opt_str(key!("comment"), param.comment.as_deref())
+        .end();
+    Ok(())
 }
 
-fn timings(timings: &models::Timings) -> Timings<&str> {
-    Timings {
-        send: number(&timings.send),
-        wait: number(&timings.wait),
-        receive: number(&timings.receive),
-        blocked: number(&timings.blocked),
-        dns: number(&timings.dns),
-        connect: number(&timings.connect),
-        ssl: number(&timings.ssl),
-        comment: timings.comment.as_deref(),
+fn write_request(
+    buf: &mut Vec<u8>,
+    py: Python<'_>,
+    request: &models::Request,
+) -> Result<(), Error> {
+    let mut object = Object::new(buf);
+    object
+        .str(key!("method"), &request.method)
+        .str(key!("url"), &request.url)
+        .str(key!("httpVersion"), &request.httpVersion);
+    object.list::<models::Cookie>(py, key!("cookies"), &request.cookies, write_cookie)?;
+    object.list::<models::Record>(py, key!("headers"), &request.headers, write_record)?;
+    object.list::<models::Record>(py, key!("queryString"), &request.queryString, write_record)?;
+    object
+        .number(key!("headersSize"), &request.headersSize)?
+        .number(key!("bodySize"), &request.bodySize)?;
+    if let Some(post_data) = &request.postData {
+        let post_data = post_data
+            .bind(py)
+            .try_borrow()
+            .map_err(serialization_py_err)?;
+        let mut inner = Object::new(object.key(key!("postData")));
+        inner.str(key!("mimeType"), &post_data.mimeType);
+        if let Some(params) = &post_data.params {
+            inner.list::<models::PostParameter>(
+                py,
+                key!("params"),
+                params,
+                write_post_parameter,
+            )?;
+        }
+        inner
+            .opt_str(key!("text"), post_data.text.as_deref())
+            .opt_str(key!("comment"), post_data.comment.as_deref())
+            .end();
     }
+    object
+        .opt_str(key!("comment"), request.comment.as_deref())
+        .end();
+    Ok(())
+}
+
+fn write_response(
+    buf: &mut Vec<u8>,
+    py: Python<'_>,
+    response: &models::Response,
+) -> Result<(), Error> {
+    let mut object = Object::new(buf);
+    object
+        .number(key!("status"), &response.status)?
+        .str(key!("statusText"), &response.statusText)
+        .str(key!("httpVersion"), &response.httpVersion);
+    object.list::<models::Cookie>(py, key!("cookies"), &response.cookies, write_cookie)?;
+    object.list::<models::Record>(py, key!("headers"), &response.headers, write_record)?;
+    let content = response
+        .content
+        .bind(py)
+        .try_borrow()
+        .map_err(serialization_py_err)?;
+    let mut inner = Object::new(object.key(key!("content")));
+    inner.number(key!("size"), &content.size)?;
+    if let Some(compression) = &content.compression {
+        inner.number(key!("compression"), compression)?;
+    }
+    inner
+        .str(key!("mimeType"), &content.mimeType)
+        .opt_str(key!("text"), content.text.as_deref())
+        .opt_str(key!("encoding"), content.encoding.as_deref())
+        .opt_str(key!("comment"), content.comment.as_deref())
+        .end();
+    object
+        .str(key!("redirectURL"), &response.redirectURL)
+        .number(key!("headersSize"), &response.headersSize)?
+        .number(key!("bodySize"), &response.bodySize)?
+        .opt_str(key!("comment"), response.comment.as_deref())
+        .end();
+    Ok(())
+}
+
+fn write_timings(buf: &mut Vec<u8>, timings: &models::Timings) -> Result<(), Error> {
+    Object::new(buf)
+        .number(key!("send"), &timings.send)?
+        .number(key!("wait"), &timings.wait)?
+        .number(key!("receive"), &timings.receive)?
+        .number(key!("blocked"), &timings.blocked)?
+        .number(key!("dns"), &timings.dns)?
+        .number(key!("connect"), &timings.connect)?
+        .number(key!("ssl"), &timings.ssl)?
+        .opt_str(key!("comment"), timings.comment.as_deref())
+        .end();
+    Ok(())
+}
+
+fn write_cache_entry(buf: &mut Vec<u8>, entry: &models::CacheEntry) -> Result<(), Error> {
+    Object::new(buf)
+        .str(key!("expires"), &entry.expires)
+        .str(key!("lastAccess"), &entry.lastAccess)
+        .str(key!("eTag"), &entry.eTag)
+        .number(key!("hitCount"), &entry.hitCount)?
+        .opt_str(key!("comment"), entry.comment.as_deref())
+        .end();
+    Ok(())
+}
+
+fn write_cache(buf: &mut Vec<u8>, py: Python<'_>, cache: &models::Cache) -> Result<(), Error> {
+    let mut object = Object::new(buf);
+    for (key, entry) in [
+        (key!("beforeRequest"), &cache.beforeRequest),
+        (key!("afterRequest"), &cache.afterRequest),
+    ] {
+        if let Some(entry) = entry {
+            let entry = entry.bind(py).try_borrow().map_err(serialization_py_err)?;
+            write_cache_entry(object.key(key), &entry)?;
+        }
+    }
+    object
+        .opt_str(key!("comment"), cache.comment.as_deref())
+        .end();
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments are the HAR entry fields"
+)]
+fn write_entry(
+    buf: &mut Vec<u8>,
+    py: Python<'_>,
+    is_first: bool,
+    started_date_time: &str,
+    time: &PyNumber,
+    request: &Bound<'_, models::Request>,
+    response: &Bound<'_, models::Response>,
+    timings: &Bound<'_, models::Timings>,
+    cache: Option<&Bound<'_, models::Cache>>,
+    server_ip_address: Option<&str>,
+    connection: Option<&str>,
+    comment: Option<&str>,
+) -> Result<(), Error> {
+    buf.extend_from_slice(if is_first { b"\n" } else { b",\n" });
+    buf.extend_from_slice(b"            {\n                \"startedDateTime\": ");
+    json::write_str(buf, started_date_time);
+    buf.extend_from_slice(entry_field!("time"));
+    json::write_number(buf, &number(time))?;
+    buf.extend_from_slice(entry_field!("request"));
+    let request = request.try_borrow().map_err(serialization_py_err)?;
+    write_request(buf, py, &request)?;
+    buf.extend_from_slice(entry_field!("response"));
+    let response = response.try_borrow().map_err(serialization_py_err)?;
+    write_response(buf, py, &response)?;
+    buf.extend_from_slice(entry_field!("timings"));
+    let timings = timings.try_borrow().map_err(serialization_py_err)?;
+    write_timings(buf, &timings)?;
+    buf.extend_from_slice(entry_field!("cache"));
+    if let Some(cache) = cache {
+        let cache = cache.try_borrow().map_err(serialization_py_err)?;
+        write_cache(buf, py, &cache)?;
+    } else {
+        buf.extend_from_slice(b"{}");
+    }
+    for (key, value) in [
+        (entry_field!("serverIPAddress"), server_ip_address),
+        (entry_field!("connection"), connection),
+        (entry_field!("comment"), comment),
+    ] {
+        if let Some(value) = value {
+            buf.extend_from_slice(key);
+            json::write_str(buf, value);
+        }
+    }
+    buf.extend_from_slice(b"\n            }");
+    Ok(())
 }
 
 /// Name, version and comment of a `Creator` or `Browser`; the header omits empty comments.
@@ -424,91 +672,24 @@ impl HarFile {
         let server_ip_address = truthy_str(serverIPAddress)?;
         let connection = truthy_str(connection)?;
         let comment = truthy_str(comment)?;
-
-        // Borrow every model first; the Rust entry below borrows their strings.
-        let request = request.try_borrow()?;
-        let request_cookies = borrow_list::<models::Cookie>(py, &request.cookies)?;
-        let request_headers = borrow_list::<models::Record>(py, &request.headers)?;
-        let query_string = borrow_list::<models::Record>(py, &request.queryString)?;
-        let post_data = request
-            .postData
-            .as_ref()
-            .map(|data| data.bind(py).try_borrow())
-            .transpose()?;
-        let post_params = post_data
-            .as_ref()
-            .and_then(|data| data.params.as_ref())
-            .map(|params| borrow_list::<models::PostParameter>(py, params))
-            .transpose()?;
-        let response = response.try_borrow()?;
-        let response_cookies = borrow_list::<models::Cookie>(py, &response.cookies)?;
-        let response_headers = borrow_list::<models::Record>(py, &response.headers)?;
-        let content = response.content.bind(py).try_borrow()?;
-        let timings = timings.try_borrow()?;
-        let cache = cache.map(Bound::try_borrow).transpose()?;
-        let before_request = cache
-            .as_ref()
-            .and_then(|cache| cache.beforeRequest.as_ref())
-            .map(|entry| entry.bind(py).try_borrow())
-            .transpose()?;
-        let after_request = cache
-            .as_ref()
-            .and_then(|cache| cache.afterRequest.as_ref())
-            .map(|entry| entry.bind(py).try_borrow())
-            .transpose()?;
-
-        let entry: Entry<&str> = Entry {
-            started_date_time: started_date_time.as_str(),
-            time: number(&time),
-            request: Request {
-                method: &request.method,
-                url: &request.url,
-                http_version: &request.httpVersion,
-                cookies: request_cookies.iter().map(|value| cookie(value)).collect(),
-                headers: request_headers.iter().map(|value| record(value)).collect(),
-                query_string: query_string.iter().map(|value| record(value)).collect(),
-                post_data: post_data.as_ref().map(|data| PostData {
-                    mime_type: &*data.mimeType,
-                    params: post_params
-                        .as_ref()
-                        .map(|params| params.iter().map(|value| post_parameter(value)).collect()),
-                    text: data.text.as_deref(),
-                    comment: data.comment.as_deref(),
-                }),
-                headers_size: number(&request.headersSize),
-                body_size: number(&request.bodySize),
-                comment: request.comment.as_deref(),
-            },
-            response: Response {
-                status: number(&response.status),
-                status_text: &response.statusText,
-                http_version: &response.httpVersion,
-                cookies: response_cookies.iter().map(|value| cookie(value)).collect(),
-                headers: response_headers.iter().map(|value| record(value)).collect(),
-                content: Content {
-                    size: number(&content.size),
-                    compression: content.compression.as_ref().map(number),
-                    mime_type: &content.mimeType,
-                    text: content.text.as_deref(),
-                    encoding: content.encoding.as_deref(),
-                    comment: content.comment.as_deref(),
-                },
-                redirect_url: &response.redirectURL,
-                headers_size: number(&response.headersSize),
-                body_size: number(&response.bodySize),
-                comment: response.comment.as_deref(),
-            },
-            timings: self::timings(&timings),
-            cache: cache.as_ref().map(|cache| Cache {
-                before_request: before_request.as_deref().map(cache_entry),
-                after_request: after_request.as_deref().map(cache_entry),
-                comment: cache.comment.as_deref(),
-            }),
-            server_ip_address: server_ip_address.as_deref(),
-            connection: connection.as_deref(),
-            comment: comment.as_deref(),
-        };
-        self.writer(py)?.add_entry(&entry).map_err(into_py_err)
+        self.writer(py)?
+            .add_entry_with(|buf, is_first| {
+                write_entry(
+                    buf,
+                    py,
+                    is_first,
+                    started_date_time.as_str(),
+                    &time,
+                    request,
+                    response,
+                    timings,
+                    cache,
+                    server_ip_address.as_deref(),
+                    connection.as_deref(),
+                    comment.as_deref(),
+                )
+            })
+            .map_err(into_py_err)
     }
 }
 

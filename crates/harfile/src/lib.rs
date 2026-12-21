@@ -53,7 +53,8 @@
 #![warn(missing_docs)]
 use std::{fmt, io};
 
-mod json;
+#[doc(hidden)]
+pub mod json;
 
 /// HAR specification version written to every file.
 pub const HAR_VERSION: &str = "1.2";
@@ -413,11 +414,23 @@ impl<W: io::Write> HarWriter<W> {
     /// Returns [`Error::NonFiniteFloat`] or [`Error::InvalidInteger`] for a number JSON cannot hold, writing
     /// nothing, or [`Error::Io`] if writing to the output fails now or failed before.
     pub fn add_entry<S: AsRef<str>>(&mut self, entry: &Entry<S>) -> Result<(), Error> {
+        self.add_entry_with(|buf, is_first| write_entry(buf, entry, is_first))
+    }
+
+    /// Serializes and appends an entry using the writer's reusable buffer.
+    ///
+    /// This is an implementation hook for language bindings that need to serialize their native model objects
+    /// directly. `serialize` must write one complete entry, including its leading separator, and receives whether it
+    /// is the first entry. Nothing reaches the output when serialization fails.
+    #[doc(hidden)]
+    pub fn add_entry_with(
+        &mut self,
+        serialize: impl FnOnce(&mut Vec<u8>, bool) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         self.check_failed()?;
         let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
-        let result =
-            write_entry(&mut buf, entry, !self.has_entries).and_then(|()| Ok(self.write(&buf)?));
+        let result = serialize(&mut buf, !self.has_entries).and_then(|()| Ok(self.write(&buf)?));
         self.buf = buf;
         self.has_entries |= result.is_ok();
         result

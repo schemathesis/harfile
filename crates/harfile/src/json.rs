@@ -139,7 +139,8 @@ fn escape_run<const N: usize>(
 }
 
 /// Writes `value` as a JSON string, escaping like `json.encoder.encode_basestring_ascii`.
-pub(crate) fn write_str(buf: &mut Vec<u8>, value: &str) {
+#[doc(hidden)]
+pub fn write_str(buf: &mut Vec<u8>, value: &str) {
     let bytes = value.as_bytes();
     if bytes.len() < 16 {
         // Most HAR strings are this short: a smaller buffer is cheaper to zero.
@@ -183,10 +184,8 @@ pub(crate) fn write_str(buf: &mut Vec<u8>, value: &str) {
     buf.extend_from_slice(&tmp[..=pos]);
 }
 
-pub(crate) fn write_number<S: AsRef<str>>(
-    buf: &mut Vec<u8>,
-    value: &Number<S>,
-) -> Result<(), Error> {
+#[doc(hidden)]
+pub fn write_number<S: AsRef<str>>(buf: &mut Vec<u8>, value: &Number<S>) -> Result<(), Error> {
     match value {
         Number::Int(value) => buf.extend_from_slice(itoa::Buffer::new().format(*value).as_bytes()),
         Number::BigInt(digits) => {

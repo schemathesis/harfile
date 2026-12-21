@@ -724,6 +724,25 @@ def test_failed_write_fails_later_calls():
         har.close()
 
 
+def test_partial_writes_are_retried():
+    class PartialWriter:
+        def __init__(self):
+            self.value = ""
+
+        def write(self, data):
+            written = max(1, len(data) // 2)
+            self.value += data[:written]
+            return written
+
+        def flush(self):
+            pass
+
+    output = PartialWriter()
+    with harfile.open(output) as har:
+        _add_entry(har)
+    assert len(json.loads(output.value)["log"]["entries"]) == 1
+
+
 def test_flush(tmp_path):
     path = tmp_path / "test.har"
     with harfile.open(path) as har:
