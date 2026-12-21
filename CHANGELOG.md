@@ -4,7 +4,8 @@
 
 ### Changed
 
-- The writer to Rust, shipped as compiled wheels, with byte-identical output.
+- The writer to Rust, shipped as compiled wheels, with the same output apart from floats below `1e-4` (`0.00001`
+  instead of `1e-05`).
 - **BREAKING**: Models from dataclasses to Rust classes. `repr`, `==`, `asdict()`, pickling and pattern matching are
   unchanged, and setting a field to a value of the wrong type raises `TypeError`. `dataclasses.fields`,
   `dataclasses.replace`, `dataclasses.is_dataclass` and `typing.get_type_hints` do not apply: use `copy.copy` and set
