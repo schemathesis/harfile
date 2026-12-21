@@ -35,7 +35,7 @@ jobs:
           CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
 
       - name: Run benchmarks
-        uses: CodSpeedHQ/action@v5.8.2
+        uses: CodSpeedHQ/action@v5.8.3
         with:
           token: ${{ secrets.CODSPEED_TOKEN }}
           mode: "instrumentation"
