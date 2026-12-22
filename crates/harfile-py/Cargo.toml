@@ -1,6 +1,6 @@
 [package]
 name = "harfile-py"
-version = "0.7.1"
+version = "0.8.0"
 description = "Writer for HTTP Archive (HAR) files"
 readme = "../../README.md"
 publish = false

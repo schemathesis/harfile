@@ -1,6 +1,6 @@
 [package]
 name = "harfile"
-version = "0.7.1"
+version = "0.8.0"
 description = "Streaming writer for HTTP Archive (HAR) files"
 keywords = ["har", "http", "testing"]
 categories = ["encoding", "development-tools::testing"]

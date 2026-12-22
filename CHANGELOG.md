@@ -2,6 +2,8 @@
 
 ## [Unreleased] - TBD
 
+## [0.8.0] - 2026-12-22
+
 ### Changed
 
 - The writer to Rust, shipped as compiled wheels, with the same output apart from floats below `1e-4` (`0.00001`
@@ -19,8 +21,8 @@
 - Wheels for CPython 3.10+ and free-threaded CPython 3.15+ on Linux with glibc (x86_64, aarch64, i686, armv7, riscv64,
   ppc64le, s390x) and musl (the same without s390x), macOS (x86_64, arm64) and Windows (x64, x86, arm64), plus a
   Pyodide wheel.
-- Wheels for free-threaded CPython 3.14 on x86_64 and arm64 Linux (glibc and musl), macOS and Windows, and for PyPy 3.11
-  and 3.12 on x86_64 and aarch64 Linux (glibc), macOS and x64 Windows.
+- Wheels for free-threaded CPython 3.14 on the same platforms except armv7, riscv64 and ppc64le with musl.
+- Wheels for PyPy 3.11 and 3.12 on most Linux targets, macOS and x64 Windows.
 
 ### Removed
 
@@ -28,7 +30,7 @@
 
 ### Performance
 
-- Up to 4x faster `add_entry`.
+- Up to 6x faster `add_entry`.
 - Up to 1.9x faster model creation on CPython 3.14+.
 
 ## [0.7.1] - 2026-11-22
@@ -107,7 +109,8 @@
 
 - Initial public release
 
-[Unreleased]: https://github.com/schemathesis/harfile/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/schemathesis/harfile/compare/python-v0.8.0...HEAD
+[0.8.0]: https://github.com/schemathesis/harfile/compare/v0.7.1...python-v0.8.0
 [0.7.1]: https://github.com/schemathesis/harfile/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/schemathesis/harfile/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/schemathesis/harfile/compare/v0.5.0...v0.6.0
