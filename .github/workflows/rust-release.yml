@@ -6,19 +6,23 @@ on:
       - rust-v*
 
 permissions:
-  contents: write
+  contents: write # GitHub release
+  id-token: write # Trusted Publishing on crates.io
 
 jobs:
   rust-release:
     runs-on: ubuntu-24.04
+    environment: crates.io
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1.0.6
+        id: auth
       - run: cargo publish -p harfile
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
       - name: Extract version
         run: echo "version=${GITHUB_REF#refs/tags/rust-v}" >> "$GITHUB_ENV"
       - name: Create GitHub release
