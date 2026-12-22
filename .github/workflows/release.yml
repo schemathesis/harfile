@@ -344,7 +344,6 @@ jobs:
       - wheels
       - pypy8-wheels
       - pyodide
-    # The PyPI Trusted Publisher names this workflow file and environment: keep both.
     environment: release
     permissions:
       contents: write
